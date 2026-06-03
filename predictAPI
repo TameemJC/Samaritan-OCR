@@ -1,0 +1,72 @@
+import torch
+from flask import Flask, request, jsonify
+from PIL import Image
+from torchvision import transforms
+from transformers import VisionEncoderDecoderModel
+from tokenizer import CharTokenizer
+import io
+
+app = Flask(__name__)
+
+DEVICE = "cpu"
+
+# Load tokenizer and model
+tokenizer = CharTokenizer.load("")
+model = VisionEncoderDecoderModel.from_pretrained("").to(DEVICE)
+
+max_id_in_vocab = max(tokenizer.vocab.values())
+special_ids = [tokenizer.pad_token_id, tokenizer.bos_token_id, tokenizer.eos_token_id]
+special_ids = [sid for sid in special_ids if sid is not None]
+real_vocab_size = max(max_id_in_vocab, *special_ids) + 1
+
+model.config.decoder_start_token_id = tokenizer.bos_token_id
+model.config.pad_token_id = tokenizer.pad_token_id
+model.config.eos_token_id = tokenizer.eos_token_id
+
+model.generation_config.decoder_start_token_id = tokenizer.bos_token_id
+model.generation_config.pad_token_id = tokenizer.pad_token_id
+model.generation_config.eos_token_id = tokenizer.eos_token_id
+model.config.vocab_size = real_vocab_size
+model.config.decoder.vocab_size = real_vocab_size
+
+def resize_and_pad(image: Image.Image):
+    image = image.convert("RGB")
+    w, h = image.size
+    scale = 384 / max(w, h)
+    new_w = int(w * scale)
+    new_h = int(h * scale)
+    image = image.resize((new_w, new_h), Image.BICUBIC)
+    new_image = Image.new("RGB", (384, 384), (255, 255, 255))
+    new_image.paste(image, (0, 0))
+    return new_image
+
+transform = transforms.Compose([
+    transforms.Lambda(lambda img: img.convert("RGB")),
+    transforms.Lambda(lambda img: resize_and_pad(img)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
+])
+
+@app.route('/predict', methods=['POST'])
+def predict():
+    if 'file' not in request.files:
+        return jsonify({"error": "No file part"}), 400
+    
+    file = request.files['file']
+
+    if file.filename == '':
+        return jsonify({"error": "No selected file"}), 400
+
+    image = Image.open(io.BytesIO(file.read()))
+    pixel_values = transform(image).unsqueeze(0).to(DEVICE)
+
+    with torch.no_grad():
+        output_ids = model.generate(pixel_values, max_length=64, num_beams=5)
+
+    raw_ids = output_ids[0].cpu().tolist()
+    prediction = tokenizer.decode(raw_ids)
+
+    return jsonify({"prediction": prediction[::-1]})  # Reverse if necessary
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
